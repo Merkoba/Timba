@@ -3,12 +3,17 @@ import time
 import random
 import subprocess
 import socket
+import shutil
 
 BASE_DIR = "/mnt/struct_1/pics/"
 INTERVAL_SECONDS = 60
 VALID_EXTENSIONS = {".jpg", ".jpeg", ".png", ".gif"}
-SOCKET_PATH = "/tmp/timba.sock"
-BINARY_PATH = "target/release/timba"
+SOCKET_PATH = (
+    os.path.join(os.environ["XDG_RUNTIME_DIR"], "timba.sock")
+    if os.environ.get("XDG_RUNTIME_DIR")
+    else f"/tmp/timba-{os.getuid()}.sock"
+)
+BINARY_PATH = shutil.which("timba") or "target/release/timba"
 
 
 def get_all_images(base_dir):
@@ -29,10 +34,12 @@ def send_to_socket(image_path):
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
             client.connect(SOCKET_PATH)
-            client.sendall(image_path.encode("utf-8"))
+            client.settimeout(5)
+            client.sendall(os.fsencode(image_path) + b"\n")
+            client.shutdown(socket.SHUT_WR)
             response = client.recv(3)
             return response == b"OK"
-    except (ConnectionRefusedError, FileNotFoundError):
+    except OSError:
         return False
 
 
