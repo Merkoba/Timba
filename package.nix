@@ -78,7 +78,8 @@ rustPlatform.buildRustPackage {
   ];
 
   postInstall = ''
-    install -Dm644 img/icon.png $out/share/pixmaps/timba.png
+    install -Dm644 img/icon.png $out/share/icons/hicolor/256x256/apps/timba.png
+    install -Dm644 img/icon.svg $out/share/icons/hicolor/scalable/apps/timba.svg
   '';
 
   postFixup = ''

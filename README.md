@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="img/icon.png" alt="Timba" width="160">
+  <img src="img/icon.png" alt="Timba" width="128">
 </p>
 
 <h1 align="center">Timba</h1>

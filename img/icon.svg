@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <g style="isolation:isolate">
+    <!-- ochre sun, off-register -->
+    <circle cx="100" cy="104" r="74" fill="#e8a400"/>
+    <!-- green wedge -->
+    <path d="M128 236 A104 104 0 0 0 232 132 L128 132 Z" fill="#0b6b4f" style="mix-blend-mode:multiply"/>
+    <!-- iris -->
+    <circle cx="134" cy="132" r="46" fill="#e2330f" style="mix-blend-mode:multiply"/>
+    <!-- bone-white underlay so the ink reads on dark panels -->
+    <g fill="none" stroke="#f2e3bf" stroke-linecap="round">
+      <path d="M16 140 Q118 22 236 118" stroke-width="21"/>
+      <path d="M30 150 Q134 246 244 134" stroke-width="17"/>
+      <path d="M172 50 L190 20 M196 64 L218 36 M218 82 L242 58" stroke-width="14"/>
+      <path d="M40 196 L62 218 M26 214 L48 236 M60 184 L82 206" stroke-width="10"/>
+    </g>
+    <!-- pupil -->
+    <circle cx="142" cy="124" r="19" fill="#141210"/>
+    <!-- lids: two open brush arcs that don't quite meet -->
+    <g fill="none" stroke="#141210" stroke-linecap="round">
+      <path d="M16 140 Q118 22 236 118" stroke-width="13"/>
+      <path d="M30 150 Q134 246 244 134" stroke-width="9"/>
+      <!-- lashes / hatching -->
+      <path d="M172 50 L190 20 M196 64 L218 36 M218 82 L242 58" stroke-width="7"/>
+      <path d="M40 196 L62 218 M26 214 L48 236 M60 184 L82 206" stroke-width="4"/>
+    </g>
+  </g>
+</svg>
