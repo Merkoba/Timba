@@ -189,6 +189,7 @@ impl TimbaApp {
     }
 
     fn load_image(&mut self, ctx: &egui::Context) {
+        // Images are drawn only once both texture and original_size are set.
         self.texture = None;
         self.error_message = None;
         self.original_size = None;
@@ -247,6 +248,10 @@ impl TimbaApp {
     fn set_frames(&mut self, frames: Vec<(egui::ColorImage, Duration)>, ctx: &egui::Context) {
         self.current_frame = 0;
         self.last_frame_time = Instant::now();
+
+        // Only the aspect ratio matters here: the image is scaled to fit the window.
+        let [w, h] = frames[0].0.size;
+        self.original_size = Some(egui::vec2(w as f32, h as f32));
 
         if frames.len() == 1 {
             let (image, _) = frames.into_iter().next().unwrap();
