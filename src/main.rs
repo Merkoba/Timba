@@ -80,6 +80,13 @@ impl App for TimbaApp {
             };
 
             self.open(path, &ctx);
+        } else if self.image_path.is_some()
+            && self.texture.is_none()
+            && self.error_message.is_none()
+        {
+            // The image passed on the command line is loaded on the first
+            // frame, once the context knows the GPU's max texture size.
+            self.load_image(&ctx);
         }
 
         let scroll_y = ui.input(|i| {
