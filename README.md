@@ -14,6 +14,7 @@
 - Image scales to fit the window and keeps its aspect ratio
 - Every image opens in its own window
 - Remembers the images dropped onto a window, so you can scroll back to earlier ones
+- Left / right arrows step through the images in the folder, in the order Dolphin shows them
 - Drag and drop
 - Native Wayland, with X11 as a fallback
 
@@ -28,6 +29,7 @@ timba path/to/image.png
 | Double click     | Toggle maximize                |
 | Right click      | Copy the image path            |
 | Mouse wheel      | Go back / forward in history   |
+| Left / Right     | Previous / next image in folder |
 | Drop a file      | Open it                        |
 
 Running `timba` with no argument opens an empty window you can drop images onto.
