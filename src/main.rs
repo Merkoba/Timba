@@ -1,5 +1,6 @@
 use eframe::{egui, App, Frame};
 use std::cmp::Ordering;
+use std::collections::HashSet;
 use std::ffi::{c_char, c_void, CString};
 use std::os::unix::ffi::OsStrExt;
 use std::time::SystemTime;
@@ -7,10 +8,11 @@ use image::codecs::gif::GifDecoder;
 use image::{AnimationDecoder, DynamicImage, ImageFormat, ImageReader, RgbaImage};
 use std::ffi::OsStr;
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
+use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -19,6 +21,8 @@ const ICON: &[u8] = include_bytes!("../img/icon.png");
 // GIFs with 0 delay are usually meant to play at ~10fps (browser behaviour).
 const MIN_FRAME_DELAY: Duration = Duration::from_millis(20);
 const DEFAULT_FRAME_DELAY: Duration = Duration::from_millis(100);
+/// How many viewed images the history file keeps.
+const VIEWED_LIMIT: usize = 20_000;
 
 struct TimbaApp {
     texture: Option<egui::TextureHandle>,
@@ -33,6 +37,14 @@ struct TimbaApp {
     history_index: usize,
     /// Paths read from stdin when started with --stdin.
     stdin_paths: mpsc::Receiver<PathBuf>,
+    /// The history window, while it is open.
+    viewed_dialog: Option<ViewedDialog>,
+    /// Image picked in the history window, opened on the next frame.
+    pending_open: Option<PathBuf>,
+    /// Last path written to the history file, so reloads don't repeat it.
+    last_recorded: Option<PathBuf>,
+    /// When the history window was last closed.
+    dialog_closed_at: Option<Instant>,
 }
 
 impl App for TimbaApp {
@@ -43,7 +55,7 @@ impl App for TimbaApp {
             self.is_maximized = real_maximized_state;
         }
 
-        let mut load_path = None;
+        let mut load_path = self.pending_open.take();
 
         while let Ok(path) = self.stdin_paths.try_recv() {
             load_path = Some(path);
@@ -86,7 +98,10 @@ impl App for TimbaApp {
                 .sum::<f32>()
         });
 
-        if scroll_y != 0.0 && !self.history.is_empty() {
+        // While the history window is open, the wheel and keys belong to it.
+        let dialog_open = self.viewed_dialog.is_some();
+
+        if scroll_y != 0.0 && !self.history.is_empty() && !dialog_open {
             let mut new_index = self.history_index;
 
             if scroll_y > 0.0 {
@@ -106,7 +121,7 @@ impl App for TimbaApp {
                 - i.key_pressed(egui::Key::ArrowLeft) as isize
         });
 
-        if step != 0 {
+        if step != 0 && !dialog_open {
             let sibling = self.image_path.as_deref().and_then(|p| sibling_image(p, step));
 
             if let Some(path) = sibling {
@@ -153,16 +168,32 @@ impl App for TimbaApp {
         // clicks itself, so a double click can't toggle maximize twice).
         let interact_response = response.interact(egui::Sense::click());
 
-        if interact_response.double_clicked() {
+        // Double clicking a row of the history window closes it on the first
+        // click; the second one lands here and must not toggle maximize.
+        let dialog_just_closed = self
+            .dialog_closed_at
+            .is_some_and(|closed| closed.elapsed() < Duration::from_millis(500));
+
+        if interact_response.double_clicked() && !dialog_just_closed {
             self.is_maximized = !self.is_maximized;
             ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(self.is_maximized));
         }
 
-        if interact_response.secondary_clicked() {
-            if let Some(path) = &self.image_path {
-                ctx.copy_text(path.to_string_lossy().into_owned());
-            }
+        interact_response.context_menu(|ui| self.context_menu(ui));
+
+        let open_history = ui.input(|i| i.modifiers.is_none() && i.key_pressed(egui::Key::H));
+
+        let copy = ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy)));
+
+        if copy && !dialog_open {
+            self.copy_image(&ctx);
         }
+
+        if open_history && !dialog_open {
+            self.viewed_dialog = Some(ViewedDialog::new());
+        }
+
+        self.show_viewed_dialog(&ctx);
     }
 }
 
@@ -180,6 +211,108 @@ impl TimbaApp {
             is_maximized: false,
             history_index: 0,
             stdin_paths,
+            viewed_dialog: None,
+            pending_open: None,
+            last_recorded: None,
+            dialog_closed_at: None,
+        }
+    }
+
+    fn context_menu(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let has_image = self.image_path.is_some();
+
+        if ui.add(egui::Button::new("History…").shortcut_text("H")).clicked() {
+            self.viewed_dialog = Some(ViewedDialog::new());
+        }
+
+        ui.separator();
+
+        let copy_image = egui::Button::new("Copy Image").shortcut_text("Ctrl+C");
+
+        if ui.add_enabled(self.texture.is_some(), copy_image).clicked() {
+            self.copy_image(&ctx);
+        }
+
+        if ui.add_enabled(has_image, egui::Button::new("Copy Path")).clicked() {
+            if let Some(path) = &self.image_path {
+                ctx.copy_text(path.to_string_lossy().into_owned());
+            }
+        }
+
+        if ui.add_enabled(has_image, egui::Button::new("Copy Name")).clicked() {
+            if let Some(name) = self.image_path.as_deref().and_then(Path::file_name) {
+                ctx.copy_text(name.to_string_lossy().into_owned());
+            }
+        }
+
+        if ui.add_enabled(has_image, egui::Button::new("Show in Folder")).clicked() {
+            if let Some(path) = self.image_path.clone() {
+                show_in_folder(path);
+            }
+        }
+
+        if ui.add_enabled(has_image, egui::Button::new("Reload")).clicked() {
+            self.load_image(&ctx);
+        }
+
+        ui.separator();
+
+        let maximize = if self.is_maximized { "Restore" } else { "Maximize" };
+
+        if ui.button(maximize).clicked() {
+            self.is_maximized = !self.is_maximized;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(self.is_maximized));
+        }
+
+        if ui.button("Quit").clicked() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
+    /// Put the image itself (the current frame of a GIF) on the clipboard.
+    fn copy_image(&self, ctx: &egui::Context) {
+        if let Some(frames) = &self.gif_frames {
+            ctx.copy_image(frames[self.current_frame].0.clone());
+            return;
+        }
+
+        let (Some(path), Some(_)) = (&self.image_path, &self.texture) else {
+            return;
+        };
+
+        // Decode again instead of keeping a second copy of every image in
+        // memory; this also copies it at full size.
+        let decoded = ImageReader::open(path)
+            .and_then(|r| r.with_guessed_format())
+            .map_err(|e| e.to_string())
+            .and_then(|r| r.decode().map_err(|e| e.to_string()));
+
+        match decoded {
+            Ok(img) => ctx.copy_image(to_clipboard_image(img.to_rgba8())),
+            Err(e) => eprintln!("{}: cannot copy image: {}", path.display(), e),
+        }
+    }
+
+    fn show_viewed_dialog(&mut self, ctx: &egui::Context) {
+        let Some(dialog) = &mut self.viewed_dialog else {
+            return;
+        };
+
+        let mut chosen = None;
+
+        let modal = egui::Modal::new(egui::Id::new("viewed_dialog")).show(ctx, |ui| {
+            chosen = dialog.ui(ui);
+        });
+
+        if let Some(path) = chosen {
+            self.pending_open = Some(path);
+            self.viewed_dialog = None;
+            self.dialog_closed_at = Some(Instant::now());
+            ctx.request_repaint();
+        } else if modal.should_close() {
+            self.viewed_dialog = None;
+            self.dialog_closed_at = Some(Instant::now());
         }
     }
 
@@ -219,9 +352,17 @@ impl TimbaApp {
             Err(e) => Err(format!("Failed to open file: {}", e)),
         };
 
-        if let Err(err) = result {
-            eprintln!("{}: {}", path.display(), err);
-            self.error_message = Some(err);
+        match result {
+            Ok(()) => {
+                if self.last_recorded.as_ref() != Some(&path) {
+                    record_viewed(&path);
+                    self.last_recorded = Some(path);
+                }
+            }
+            Err(err) => {
+                eprintln!("{}: {}", path.display(), err);
+                self.error_message = Some(err);
+            }
         }
 
         ctx.request_repaint();
@@ -293,6 +434,276 @@ impl TimbaApp {
 
         ctx.request_repaint_after(frames[self.current_frame].1.saturating_sub(elapsed));
     }
+}
+
+struct ViewedEntry {
+    path: PathBuf,
+    name: String,
+    dir: String,
+    /// Lowercase full path, matched against the filter.
+    haystack: String,
+}
+
+/// The history window: every image viewed in the past, newest first, with a
+/// filter box to narrow it down.
+struct ViewedDialog {
+    entries: Vec<ViewedEntry>,
+    /// Indexes into `entries` that match the filter.
+    matches: Vec<usize>,
+    filter: String,
+    /// Position in `matches` of the row the keyboard is on.
+    selected: usize,
+    scroll_offset: f32,
+    view_height: f32,
+}
+
+impl ViewedDialog {
+    fn new() -> Self {
+        Self::from_paths(load_viewed())
+    }
+
+    fn from_paths(paths: Vec<PathBuf>) -> Self {
+        let entries: Vec<ViewedEntry> = paths
+            .into_iter()
+            .map(|path| {
+                let lossy = |part: Option<&OsStr>| {
+                    part.map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()
+                };
+
+                ViewedEntry {
+                    name: lossy(path.file_name()),
+                    dir: lossy(path.parent().map(Path::as_os_str)),
+                    haystack: path.to_string_lossy().to_lowercase(),
+                    path,
+                }
+            })
+            .collect();
+
+        Self {
+            matches: (0..entries.len()).collect(),
+            entries,
+            filter: String::new(),
+            selected: 0,
+            scroll_offset: 0.0,
+            view_height: 0.0,
+        }
+    }
+
+    /// Every word of the filter has to appear somewhere in the path.
+    fn apply_filter(&mut self) {
+        let filter = self.filter.to_lowercase();
+        let words: Vec<&str> = filter.split_whitespace().collect();
+
+        self.matches = (0..self.entries.len())
+            .filter(|&i| words.iter().all(|word| self.entries[i].haystack.contains(word)))
+            .collect();
+        self.selected = 0;
+    }
+
+    /// Draws the window and returns the image the user picked, if any.
+    fn ui(&mut self, ui: &mut egui::Ui) -> Option<PathBuf> {
+        let screen = ui.ctx().content_rect();
+        ui.set_width((screen.width() - 60.0).clamp(200.0, 700.0));
+        let list_height = (screen.height() - 140.0).clamp(60.0, 480.0);
+
+        let (step, enter) = ui.input(|i| {
+            let page = (self.view_height / 24.0).max(1.0) as isize;
+            let step = i.key_pressed(egui::Key::ArrowDown) as isize
+                - i.key_pressed(egui::Key::ArrowUp) as isize
+                + page * i.key_pressed(egui::Key::PageDown) as isize
+                - page * i.key_pressed(egui::Key::PageUp) as isize;
+
+            (step, i.key_pressed(egui::Key::Enter))
+        });
+
+        let filter_response = ui.add(
+            egui::TextEdit::singleline(&mut self.filter)
+                .hint_text("Filter history…")
+                .desired_width(f32::INFINITY),
+        );
+
+        // Typing always goes to the filter, even after using the scroll bar.
+        if !filter_response.has_focus() {
+            filter_response.request_focus();
+        }
+
+        let mut scroll_to_selected = false;
+
+        if filter_response.changed() {
+            self.apply_filter();
+            scroll_to_selected = true;
+        }
+
+        if step != 0 && !self.matches.is_empty() {
+            self.selected = self
+                .selected
+                .saturating_add_signed(step)
+                .min(self.matches.len() - 1);
+            scroll_to_selected = true;
+        }
+
+        ui.weak(format!("{} of {} images", self.matches.len(), self.entries.len()));
+        ui.separator();
+
+        let font = egui::TextStyle::Button.resolve(ui.style());
+        let row_height = (ui.text_style_height(&egui::TextStyle::Button)
+            + ui.spacing().button_padding.y * 2.0)
+            .max(ui.spacing().interact_size.y);
+        let row_step = row_height + ui.spacing().item_spacing.y;
+
+        let mut scroll_area = egui::ScrollArea::vertical()
+            .max_height(list_height)
+            .auto_shrink([false, false]);
+
+        if scroll_to_selected {
+            // Rows outside the view aren't laid out, so scroll by hand.
+            let top = self.selected as f32 * row_step;
+
+            if top < self.scroll_offset {
+                scroll_area = scroll_area.vertical_scroll_offset(top);
+            } else if top + row_height > self.scroll_offset + self.view_height {
+                scroll_area =
+                    scroll_area.vertical_scroll_offset(top + row_height - self.view_height);
+            }
+        }
+
+        let mut chosen = None;
+
+        if enter {
+            chosen = self.matches.get(self.selected).copied();
+        }
+
+        let name_color = ui.visuals().strong_text_color();
+        let dir_color = ui.visuals().weak_text_color();
+
+        let output = scroll_area.show_rows(ui, row_height, self.matches.len(), |ui, rows| {
+            ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), |ui| {
+                for row in rows {
+                    let index = self.matches[row];
+                    let entry = &self.entries[index];
+                    let format = |color| egui::TextFormat {
+                        font_id: font.clone(),
+                        color,
+                        ..Default::default()
+                    };
+
+                    let mut job = egui::text::LayoutJob::default();
+                    job.append(&entry.name, 0.0, format(name_color));
+                    job.append(&entry.dir, 12.0, format(dir_color));
+
+                    let button = egui::Button::selectable(row == self.selected, job)
+                        .truncate()
+                        .min_size(egui::vec2(0.0, row_height));
+
+                    if ui.add(button).clicked() {
+                        chosen = Some(index);
+                    }
+                }
+            });
+        });
+
+        self.scroll_offset = output.state.offset.y;
+        self.view_height = output.inner_rect.height();
+
+        chosen.map(|index| self.entries[index].path.clone())
+    }
+}
+
+fn viewed_file() -> Option<PathBuf> {
+    Some(xdg_dir("XDG_STATE_HOME", ".local/state")?.join("timba/history"))
+}
+
+/// Append a path to the history file. Appending keeps this safe with
+/// several windows open; duplicates are dropped when the file is read.
+fn record_viewed(path: &Path) {
+    let bytes = path.as_os_str().as_bytes();
+
+    // The file holds one path per line.
+    if bytes.contains(&b'\n') {
+        return;
+    }
+
+    let Some(file) = viewed_file() else {
+        return;
+    };
+
+    let result = fs::create_dir_all(file.parent().unwrap_or(Path::new("/")))
+        .and_then(|_| fs::OpenOptions::new().create(true).append(true).open(&file))
+        .and_then(|mut f| f.write_all(&[bytes, b"\n"].concat()));
+
+    if let Err(e) = result {
+        eprintln!("{}: cannot save history: {}", file.display(), e);
+    }
+}
+
+/// The distinct paths in a history file, newest first, and how many lines
+/// the file had.
+fn parse_viewed(data: &[u8]) -> (Vec<PathBuf>, usize) {
+    let lines: Vec<&[u8]> = data.split(|b| *b == b'\n').filter(|l| !l.is_empty()).collect();
+    let mut seen = HashSet::new();
+
+    let paths = lines
+        .iter()
+        .rev()
+        .filter(|line| seen.insert(**line))
+        .take(VIEWED_LIMIT)
+        .map(|line| PathBuf::from(OsStr::from_bytes(line)))
+        .collect();
+
+    (paths, lines.len())
+}
+
+/// Viewed images, newest first.
+fn load_viewed() -> Vec<PathBuf> {
+    let Some(file) = viewed_file() else {
+        return Vec::new();
+    };
+
+    let (paths, lines) = parse_viewed(&fs::read(&file).unwrap_or_default());
+
+    // Rewrite the file now and then to shed duplicates and the oldest entries.
+    if lines > VIEWED_LIMIT * 2 {
+        let mut data = Vec::new();
+
+        for path in paths.iter().rev() {
+            data.extend_from_slice(path.as_os_str().as_bytes());
+            data.push(b'\n');
+        }
+
+        let tmp = file.with_extension(format!("tmp{}", std::process::id()));
+
+        if fs::write(&tmp, data).and_then(|_| fs::rename(&tmp, &file)).is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+    }
+
+    paths
+}
+
+/// Open the file manager on the image's folder, with the image selected
+/// when the file manager is Dolphin.
+fn show_in_folder(path: PathBuf) {
+    // Wait on a thread so the child doesn't linger as a zombie.
+    thread::spawn(move || {
+        if Command::new("dolphin").arg("--select").arg(&path).status().is_err() {
+            if let Some(dir) = path.parent() {
+                let _ = Command::new("xdg-open").arg(dir).status();
+            }
+        }
+    });
+}
+
+/// The clipboard takes the pixel bytes as they are and expects plain
+/// (not premultiplied) alpha, so the usual conversion would darken
+/// translucent pixels.
+fn to_clipboard_image(rgba: RgbaImage) -> egui::ColorImage {
+    let size = [rgba.width() as usize, rgba.height() as usize];
+    let pixels = rgba
+        .pixels()
+        .map(|p| egui::Color32::from_rgba_premultiplied(p[0], p[1], p[2], p[3]))
+        .collect();
+
+    egui::ColorImage::new(size, pixels)
 }
 
 fn to_color_image(rgba: RgbaImage) -> egui::ColorImage {
@@ -715,6 +1126,97 @@ mod tests {
         let mut names = vec!["img10.png", "b.png", "IMG2.png", "img_1.png", "img02.png", "A.png"];
         names.sort_by(|a, b| natural_cmp(a, b));
         assert_eq!(names, ["A.png", "b.png", "img_1.png", "IMG2.png", "img02.png", "img10.png"]);
+    }
+
+    #[test]
+    fn viewed_history_is_newest_first_without_duplicates() {
+        let (paths, lines) = parse_viewed(b"/a.png\n/b.png\n\n/a.png\n/c.png\n");
+        let expected: Vec<PathBuf> = ["/c.png", "/a.png", "/b.png"].iter().map(PathBuf::from).collect();
+        assert_eq!(paths, expected);
+        assert_eq!(lines, 4);
+    }
+
+    fn dialog_frame(
+        ctx: &egui::Context,
+        dialog: &mut ViewedDialog,
+        events: Vec<egui::Event>,
+    ) -> Option<PathBuf> {
+        let mut chosen = None;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+            events,
+            ..Default::default()
+        };
+
+        let _ = ctx.run_ui(input, |ui| {
+            egui::Modal::new(egui::Id::new("test")).show(ui.ctx(), |ui| {
+                chosen = chosen.take().or(dialog.ui(ui));
+            });
+        });
+
+        chosen
+    }
+
+    fn key(key: egui::Key) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn history_window_filters_and_picks() {
+        let mut paths: Vec<PathBuf> = (0..500).map(|i| PathBuf::from(format!("/pics/{i}.png"))).collect();
+        paths.insert(1, PathBuf::from("/pics/2024/Cat.png"));
+        paths.insert(300, PathBuf::from("/other/cat-2024.jpg"));
+
+        let ctx = egui::Context::default();
+        let mut dialog = ViewedDialog::from_paths(paths);
+
+        assert_eq!(dialog_frame(&ctx, &mut dialog, vec![]), None);
+        assert_eq!(dialog.matches.len(), 502);
+
+        // Keyboard walks the whole list, scrolling rows into view.
+        for _ in 0..3 {
+            dialog_frame(&ctx, &mut dialog, vec![key(egui::Key::PageDown)]);
+        }
+        dialog_frame(&ctx, &mut dialog, vec![]);
+        assert!(dialog.selected > 3);
+        let top = dialog.selected as f32 * 20.0;
+        assert!(dialog.scroll_offset > 0.0 && dialog.scroll_offset <= top + 60.0);
+
+        dialog_frame(&ctx, &mut dialog, vec![egui::Event::Text("CAT 2024".to_owned())]);
+        assert_eq!(dialog.filter, "CAT 2024");
+        assert_eq!(dialog.matches.len(), 2);
+        assert_eq!(dialog.selected, 0);
+
+        dialog_frame(&ctx, &mut dialog, vec![key(egui::Key::ArrowDown)]);
+        dialog_frame(&ctx, &mut dialog, vec![key(egui::Key::ArrowDown)]);
+        assert_eq!(dialog.selected, 1);
+
+        let chosen = dialog_frame(&ctx, &mut dialog, vec![key(egui::Key::Enter)]);
+        assert_eq!(chosen, Some(PathBuf::from("/other/cat-2024.jpg")));
+
+        // Clicking a row picks it.
+        dialog_frame(&ctx, &mut dialog, vec![key(egui::Key::ArrowUp)]);
+        let click = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+
+        // The rows sit somewhere below the filter box; probe downwards.
+        let clicked = (100..300).step_by(6).find_map(|y| {
+            let pos = egui::pos2(400.0, y as f32);
+            dialog_frame(&ctx, &mut dialog, vec![egui::Event::PointerMoved(pos)]);
+            dialog_frame(&ctx, &mut dialog, vec![click(pos, true)]);
+            dialog_frame(&ctx, &mut dialog, vec![click(pos, false)])
+        });
+        assert_eq!(clicked, Some(PathBuf::from("/pics/2024/Cat.png")));
     }
 
     #[test]

@@ -15,6 +15,7 @@
 - Every image opens in its own window
 - Remembers the images dropped onto a window, so you can scroll back to earlier ones
 - Left / right arrows step through the images in the folder, in the order Dolphin shows them
+- Keeps a searchable history of every image you have viewed, so you can go back to them later
 - Drag and drop
 - Native Wayland, with X11 as a fallback
 
@@ -27,12 +28,22 @@ timba path/to/image.png
 | Action           | Result                         |
 | ---------------- | ------------------------------ |
 | Double click     | Toggle maximize                |
-| Right click      | Copy the image path            |
+| Right click      | Context menu (history, copy image / path / name, show in folder, ...) |
+| H                | Open the history of viewed images |
+| Ctrl+C           | Copy the image to the clipboard |
 | Mouse wheel      | Go back / forward in history   |
 | Left / Right     | Previous / next image in folder |
 | Drop a file      | Open it                        |
 
 Running `timba` with no argument opens an empty window you can drop images onto.
+
+### History
+
+Every image you view is remembered in `~/.local/state/timba/history` (the last
+20,000 of them). Press `H`, or right click and pick **History…**, to list them
+newest first. Type to filter: every word has to appear somewhere in the path, so
+`cat 2024` finds `/pics/2024/cat.png`. Click an image to open it, or use
+Up / Down and Enter. Escape closes the list.
 
 ## Install on NixOS
 
