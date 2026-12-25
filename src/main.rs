@@ -5,7 +5,7 @@ use std::ffi::{c_char, c_void, CString};
 use std::os::unix::ffi::OsStrExt;
 use std::time::SystemTime;
 use image::codecs::gif::GifDecoder;
-use image::{AnimationDecoder, DynamicImage, ImageFormat, ImageReader, RgbaImage};
+use image::{AnimationDecoder, DynamicImage, ImageDecoder, ImageFormat, ImageReader, RgbaImage};
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -23,6 +23,10 @@ const MIN_FRAME_DELAY: Duration = Duration::from_millis(20);
 const DEFAULT_FRAME_DELAY: Duration = Duration::from_millis(100);
 /// How many viewed images the history file keeps.
 const VIEWED_LIMIT: usize = 20_000;
+/// How much one press of + or - zooms.
+const KEY_ZOOM_STEP: f32 = 1.25;
+/// The closest zoom, in screen pixels per image pixel.
+const MAX_ZOOM: f32 = 32.0;
 
 struct TimbaApp {
     texture: Option<egui::TextureHandle>,
@@ -33,6 +37,15 @@ struct TimbaApp {
     current_frame: usize,
     last_frame_time: Instant,
     is_maximized: bool,
+    is_fullscreen: bool,
+    /// How the image is turned and mirrored on screen; the file is untouched.
+    view: ViewTransform,
+    /// The zoom chosen by hand; without one the image is fitted to the window.
+    zoom: Option<Zoom>,
+    /// Zoom picked in the context menu, applied on the next frame.
+    pending_zoom: Option<ZoomStep>,
+    /// How far the image was dragged since the last frame.
+    pending_pan: egui::Vec2,
     history: Vec<PathBuf>,
     history_index: usize,
     /// Paths read from stdin when started with --stdin.
@@ -53,6 +66,10 @@ impl App for TimbaApp {
 
         if let Some(real_maximized_state) = ui.input(|i| i.viewport().maximized) {
             self.is_maximized = real_maximized_state;
+        }
+
+        if let Some(real_fullscreen_state) = ui.input(|i| i.viewport().fullscreen) {
+            self.is_fullscreen = real_fullscreen_state;
         }
 
         let mut load_path = self.pending_open.take();
@@ -92,7 +109,12 @@ impl App for TimbaApp {
             i.events
                 .iter()
                 .map(|event| match event {
-                    egui::Event::MouseWheel { delta, .. } => delta.y,
+                    // With Ctrl held the wheel zooms instead.
+                    egui::Event::MouseWheel { delta, modifiers, .. }
+                        if !modifiers.command =>
+                    {
+                        delta.y
+                    }
                     _ => 0.0,
                 })
                 .sum::<f32>()
@@ -129,6 +151,16 @@ impl App for TimbaApp {
             }
         }
 
+        if !dialog_open {
+            self.handle_view_keys(&ctx);
+        }
+
+        let zoom_request = match self.pending_zoom.take() {
+            Some(step) => Some((step, None)),
+            None if dialog_open => None,
+            None => zoom_request(&ctx),
+        };
+
         self.advance_animation(&ctx);
 
         let response = egui::CentralPanel::default()
@@ -142,15 +174,63 @@ impl App for TimbaApp {
 
                 match (&self.texture, self.original_size) {
                     (Some(texture), Some(original_size)) => {
-                        let available_size = ui.available_size();
-                        let scale = (available_size.x / original_size.x)
-                            .min(available_size.y / original_size.y);
-                        let displayed_size = original_size * scale;
+                        let turned_size = if self.view.swaps_axes() {
+                            egui::vec2(original_size.y, original_size.x)
+                        } else {
+                            original_size
+                        };
 
-                        ui.vertical_centered(|ui| {
-                            ui.add_space(((available_size.y - displayed_size.y) / 2.0).max(0.0));
-                            ui.add(egui::Image::new(texture).fit_to_exact_size(displayed_size));
-                        });
+                        let area = ui.available_rect_before_wrap();
+                        let fit = (area.width() / turned_size.x)
+                            .min(area.height() / turned_size.y);
+                        // One image pixel per screen pixel.
+                        let actual = 1.0 / ui.pixels_per_point();
+                        let pan = std::mem::take(&mut self.pending_pan);
+
+                        let shown = self
+                            .zoom
+                            .map(|zoom| (zoom.scale, zoom.offset(self.view, turned_size)));
+
+                        let mut placed = shown.map(|(scale, offset)| (scale, offset + pan));
+
+                        if let Some((step, pointer)) = zoom_request {
+                            // The wheel zooms around the pointer, keys around the middle.
+                            let anchor = pointer
+                                .filter(|pos| area.contains(*pos))
+                                .map_or(egui::Vec2::ZERO, |pos| pos - area.center());
+
+                            placed = apply_zoom(placed, step, anchor, fit, actual);
+                        }
+
+                        // A window that grew past the zoomed image fits it again.
+                        let placed = placed.filter(|(scale, _)| *scale >= fit.min(actual));
+
+                        let (scale, offset) = match placed {
+                            Some((scale, offset)) => {
+                                let offset =
+                                    clamp_offset(offset, turned_size * scale, area.size());
+
+                                // Left alone while nothing moves, so rounding can't
+                                // make the image creep.
+                                if shown != Some((scale, offset)) {
+                                    self.zoom =
+                                        Some(Zoom::new(scale, offset, self.view, turned_size));
+                                }
+
+                                (scale, offset)
+                            }
+                            None => {
+                                self.zoom = None;
+                                (fit, egui::Vec2::ZERO)
+                            }
+                        };
+
+                        let rect = egui::Rect::from_center_size(
+                            area.center() + offset,
+                            turned_size * scale,
+                        );
+
+                        ui.painter().add(self.view.mesh(texture.id(), rect));
                     }
                     _ => {
                         let text = if self.image_path.is_some() {
@@ -166,7 +246,13 @@ impl App for TimbaApp {
 
         // Single click handler for the whole window (the image does not sense
         // clicks itself, so a double click can't toggle maximize twice).
-        let interact_response = response.interact(egui::Sense::click());
+        let interact_response = response.interact(egui::Sense::click_and_drag());
+
+        // Dragging moves a zoomed image around.
+        if self.zoom.is_some() && interact_response.dragged_by(egui::PointerButton::Primary) {
+            self.pending_pan += interact_response.drag_delta();
+            ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+        }
 
         // Double clicking a row of the history window closes it on the first
         // click; the second one lands here and must not toggle maximize.
@@ -209,6 +295,11 @@ impl TimbaApp {
             current_frame: 0,
             last_frame_time: Instant::now(),
             is_maximized: false,
+            is_fullscreen: false,
+            view: ViewTransform::default(),
+            zoom: None,
+            pending_zoom: None,
+            pending_pan: egui::Vec2::ZERO,
             history_index: 0,
             stdin_paths,
             viewed_dialog: None,
@@ -258,6 +349,53 @@ impl TimbaApp {
 
         ui.separator();
 
+        let has_texture = self.texture.is_some();
+        let view_before = self.view;
+
+        let actions: [(&str, &str, fn(&mut ViewTransform)); 4] = [
+            ("Rotate Right", "R", |v| v.rotate(1)),
+            ("Rotate Left", "Shift+R", |v| v.rotate(-1)),
+            ("Flip Horizontal", "M", ViewTransform::flip_horizontal),
+            ("Flip Vertical", "V", ViewTransform::flip_vertical),
+        ];
+
+        for (label, shortcut, action) in actions {
+            let button = egui::Button::new(label).shortcut_text(shortcut);
+
+            if ui.add_enabled(has_texture, button).clicked() {
+                action(&mut self.view);
+            }
+        }
+
+        ui.separator();
+
+        let zooms = [
+            ("Zoom In", "+", ZoomStep::By(KEY_ZOOM_STEP)),
+            ("Zoom Out", "-", ZoomStep::By(1.0 / KEY_ZOOM_STEP)),
+            ("Fit to Window", "0", ZoomStep::Fit),
+            ("Actual Size", "1", ZoomStep::Actual),
+        ];
+
+        for (label, shortcut, step) in zooms {
+            let button = egui::Button::new(label).shortcut_text(shortcut);
+
+            if ui.add_enabled(has_texture, button).clicked() {
+                self.pending_zoom = Some(step);
+            }
+        }
+
+        if self.view != view_before || self.pending_zoom.is_some() {
+            ctx.request_repaint();
+        }
+
+        ui.separator();
+
+        let fullscreen = if self.is_fullscreen { "Exit Fullscreen" } else { "Fullscreen" };
+
+        if ui.add(egui::Button::new(fullscreen).shortcut_text("F")).clicked() {
+            self.set_fullscreen(!self.is_fullscreen, &ctx);
+        }
+
         let maximize = if self.is_maximized { "Restore" } else { "Maximize" };
 
         if ui.button(maximize).clicked() {
@@ -270,10 +408,54 @@ impl TimbaApp {
         }
     }
 
-    /// Put the image itself (the current frame of a GIF) on the clipboard.
+    fn set_fullscreen(&mut self, fullscreen: bool, ctx: &egui::Context) {
+        self.is_fullscreen = fullscreen;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(fullscreen));
+    }
+
+    /// Keys that rotate and flip the image or toggle fullscreen.
+    fn handle_view_keys(&mut self, ctx: &egui::Context) {
+        use egui::Key;
+
+        let (plain, shift, toggle_fullscreen, escape) = ctx.input(|i| {
+            let plain = i.modifiers.is_none();
+
+            (
+                plain,
+                i.modifiers.shift_only(),
+                i.key_pressed(Key::F11) || (plain && i.key_pressed(Key::F)),
+                plain && i.key_pressed(Key::Escape),
+            )
+        });
+
+        if toggle_fullscreen {
+            self.set_fullscreen(!self.is_fullscreen, ctx);
+        } else if escape && self.is_fullscreen {
+            self.set_fullscreen(false, ctx);
+        }
+
+        if self.texture.is_none() {
+            return;
+        }
+
+        let pressed = |key| ctx.input(|i| i.key_pressed(key));
+
+        if pressed(Key::R) && plain {
+            self.view.rotate(1);
+        } else if pressed(Key::R) && shift {
+            self.view.rotate(-1);
+        } else if pressed(Key::M) && plain {
+            self.view.flip_horizontal();
+        } else if pressed(Key::V) && plain {
+            self.view.flip_vertical();
+        }
+    }
+
+    /// Put the image itself (the current frame of a GIF) on the clipboard,
+    /// turned the way it is shown.
     fn copy_image(&self, ctx: &egui::Context) {
         if let Some(frames) = &self.gif_frames {
-            ctx.copy_image(frames[self.current_frame].0.clone());
+            ctx.copy_image(self.view.apply(&frames[self.current_frame].0));
             return;
         }
 
@@ -286,10 +468,10 @@ impl TimbaApp {
         let decoded = ImageReader::open(path)
             .and_then(|r| r.with_guessed_format())
             .map_err(|e| e.to_string())
-            .and_then(|r| r.decode().map_err(|e| e.to_string()));
+            .and_then(|r| decode_oriented(r).map_err(|e| e.to_string()));
 
         match decoded {
-            Ok(img) => ctx.copy_image(to_clipboard_image(img.to_rgba8())),
+            Ok(img) => ctx.copy_image(self.view.apply(&to_clipboard_image(img.to_rgba8()))),
             Err(e) => eprintln!("{}: cannot copy image: {}", path.display(), e),
         }
     }
@@ -317,6 +499,12 @@ impl TimbaApp {
     }
 
     fn open(&mut self, path: PathBuf, ctx: &egui::Context) {
+        // Rotation, flips and zoom belong to the image they were applied to.
+        if self.image_path.as_ref() != Some(&path) {
+            self.view = ViewTransform::default();
+            self.zoom = None;
+        }
+
         self.image_path = Some(path);
         self.load_image(ctx);
     }
@@ -345,8 +533,7 @@ impl TimbaApp {
             Ok(reader) if reader.format() == Some(ImageFormat::Gif) => {
                 load_gif(&path, max_side).map(|frames| self.set_frames(frames, ctx))
             }
-            Ok(reader) => reader
-                .decode()
+            Ok(reader) => decode_oriented(reader)
                 .map_err(|e| format!("Failed to load image: {}", e))
                 .map(|img| self.set_static(img, max_side, &path, ctx)),
             Err(e) => Err(format!("Failed to open file: {}", e)),
@@ -704,6 +891,247 @@ fn to_clipboard_image(rgba: RgbaImage) -> egui::ColorImage {
         .collect();
 
     egui::ColorImage::new(size, pixels)
+}
+
+/// Decode an image and turn it the way its EXIF orientation says, so photos
+/// taken with the camera held sideways show upright.
+fn decode_oriented(reader: ImageReader<BufReader<fs::File>>) -> image::ImageResult<DynamicImage> {
+    let mut decoder = reader.into_decoder()?;
+    // What `ImageReader::decode` does: refuse images too big to hold in memory.
+    image::Limits::default().reserve(decoder.total_bytes())?;
+    // A broken EXIF block is no reason to refuse the image.
+    let orientation = decoder.orientation().ok();
+    let mut img = DynamicImage::from_decoder(decoder)?;
+
+    if let Some(orientation) = orientation {
+        img.apply_orientation(orientation);
+    }
+
+    Ok(img)
+}
+
+/// How the image is turned on screen: mirrored left to right first, then
+/// rotated clockwise by a number of quarter turns.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct ViewTransform {
+    turns: u8,
+    mirrored: bool,
+}
+
+impl ViewTransform {
+    /// Rotate what is on screen by `step` quarter turns clockwise.
+    fn rotate(&mut self, step: i8) {
+        self.turns = (self.turns as i8 + step).rem_euclid(4) as u8;
+    }
+
+    /// Mirror what is on screen left to right.
+    fn flip_horizontal(&mut self) {
+        // Mirroring after a rotation equals the opposite rotation after mirroring.
+        self.turns = (4 - self.turns) % 4;
+        self.mirrored = !self.mirrored;
+    }
+
+    /// Mirror what is on screen top to bottom.
+    fn flip_vertical(&mut self) {
+        self.flip_horizontal();
+        self.rotate(2);
+    }
+
+    fn swaps_axes(self) -> bool {
+        self.turns % 2 == 1
+    }
+
+    /// The point of the image shown at `(x, y)` of the screen rectangle, both
+    /// in 0..=1 with the origin at the top left.
+    fn source_point(self, mut x: f64, mut y: f64) -> (f64, f64) {
+        for _ in 0..self.turns {
+            (x, y) = (y, 1.0 - x);
+        }
+
+        if self.mirrored {
+            x = 1.0 - x;
+        }
+
+        (x, y)
+    }
+
+    /// Where the point `(x, y)` of the image lands in the screen rectangle;
+    /// the opposite of `source_point`.
+    fn screen_point(self, mut x: f64, mut y: f64) -> (f64, f64) {
+        if self.mirrored {
+            x = 1.0 - x;
+        }
+
+        for _ in 0..self.turns {
+            (x, y) = (1.0 - y, x);
+        }
+
+        (x, y)
+    }
+
+    /// The textured rectangle that draws the image turned this way.
+    fn mesh(self, texture: egui::TextureId, rect: egui::Rect) -> egui::Shape {
+        let mut mesh = egui::Mesh::with_texture(texture);
+
+        for (x, y) in [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)] {
+            let (u, v) = self.source_point(x, y);
+
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: rect.lerp_inside(egui::vec2(x as f32, y as f32)),
+                uv: egui::pos2(u as f32, v as f32),
+                color: egui::Color32::WHITE,
+            });
+        }
+
+        mesh.add_triangle(0, 1, 2);
+        mesh.add_triangle(0, 2, 3);
+        egui::Shape::mesh(mesh)
+    }
+
+    /// The pixels of `image` turned this way, for the clipboard.
+    fn apply(self, image: &egui::ColorImage) -> egui::ColorImage {
+        if self == Self::default() {
+            return image.clone();
+        }
+
+        let [w, h] = image.size;
+        let [out_w, out_h] = if self.swaps_axes() { [h, w] } else { [w, h] };
+        let mut pixels = Vec::with_capacity(w * h);
+
+        for y in 0..out_h {
+            for x in 0..out_w {
+                let (u, v) = self.source_point(
+                    (x as f64 + 0.5) / out_w as f64,
+                    (y as f64 + 0.5) / out_h as f64,
+                );
+                let sx = ((u * w as f64) as usize).min(w - 1);
+                let sy = ((v * h as f64) as usize).min(h - 1);
+                pixels.push(image.pixels[sy * w + sx]);
+            }
+        }
+
+        egui::ColorImage::new([out_w, out_h], pixels)
+    }
+}
+
+/// A change of zoom asked for with the wheel, a key or the context menu.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ZoomStep {
+    /// Multiply the current zoom.
+    By(f32),
+    /// Back to fitting the window.
+    Fit,
+    /// One image pixel per screen pixel.
+    Actual,
+}
+
+/// A zoom chosen by hand.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Zoom {
+    /// Points on screen per image pixel.
+    scale: f32,
+    /// The point of the image at the middle of the window, in 0..=1 of the
+    /// image as stored, so it stays put when the image is rotated or flipped.
+    center: (f64, f64),
+}
+
+impl Zoom {
+    /// `offset` is how far the image's middle sits from the window's;
+    /// `turned_size` is the image size as shown.
+    fn new(scale: f32, offset: egui::Vec2, view: ViewTransform, turned_size: egui::Vec2) -> Self {
+        let size = turned_size * scale;
+
+        let center = view.source_point(
+            0.5 - (offset.x / size.x) as f64,
+            0.5 - (offset.y / size.y) as f64,
+        );
+
+        Self { scale, center }
+    }
+
+    /// How far the image's middle sits from the window's.
+    fn offset(self, view: ViewTransform, turned_size: egui::Vec2) -> egui::Vec2 {
+        let (x, y) = view.screen_point(self.center.0, self.center.1);
+        egui::vec2(0.5 - x as f32, 0.5 - y as f32) * turned_size * self.scale
+    }
+}
+
+/// The zoom keys and Ctrl+wheel (or a pinch), with the pointer position for
+/// the ones that zoom around it.
+fn zoom_request(ctx: &egui::Context) -> Option<(ZoomStep, Option<egui::Pos2>)> {
+    use egui::Key;
+
+    ctx.input(|i| {
+        let wheel = i.zoom_delta();
+
+        if wheel != 1.0 {
+            return Some((ZoomStep::By(wheel), i.pointer.hover_pos()));
+        }
+
+        // Ctrl with these keys scales the whole interface instead.
+        if i.modifiers.command || i.modifiers.alt {
+            return None;
+        }
+
+        let step = if i.key_pressed(Key::Plus) || i.key_pressed(Key::Equals) {
+            ZoomStep::By(KEY_ZOOM_STEP)
+        } else if i.key_pressed(Key::Minus) {
+            ZoomStep::By(1.0 / KEY_ZOOM_STEP)
+        } else if i.key_pressed(Key::Num0) {
+            ZoomStep::Fit
+        } else if i.key_pressed(Key::Num1) {
+            ZoomStep::Actual
+        } else {
+            return None;
+        };
+
+        Some((step, None))
+    })
+}
+
+/// Apply `step` to a zoom given as (scale, offset from the window's middle),
+/// keeping the image point under `anchor` (also relative to the middle) still.
+/// `fit` and `actual` are the scales that fit the window and show the image
+/// pixel for pixel. `None` is the fitted image.
+fn apply_zoom(
+    placed: Option<(f32, egui::Vec2)>,
+    step: ZoomStep,
+    anchor: egui::Vec2,
+    fit: f32,
+    actual: f32,
+) -> Option<(f32, egui::Vec2)> {
+    let (old_scale, old_offset) = placed.unwrap_or((fit, egui::Vec2::ZERO));
+
+    let target = match step {
+        ZoomStep::Fit => return None,
+        ZoomStep::Actual => actual,
+        ZoomStep::By(factor) => {
+            let target = old_scale * factor;
+
+            // Zooming out stops at the fitted image.
+            if old_scale > fit && target <= fit {
+                return None;
+            }
+
+            target
+        }
+    };
+
+    // Small images can shrink from fitted down to their actual size.
+    let scale = target.clamp(fit.min(actual), fit.max(actual * MAX_ZOOM));
+
+    if scale == old_scale {
+        return placed;
+    }
+
+    Some((scale, anchor + (old_offset - anchor) * (scale / old_scale)))
+}
+
+/// Keep a zoomed image covering the window: no gap on a side it overflows,
+/// and centred along a side it doesn't fill.
+fn clamp_offset(offset: egui::Vec2, image: egui::Vec2, window: egui::Vec2) -> egui::Vec2 {
+    let slack = ((image - window) / 2.0).max(egui::Vec2::ZERO);
+    offset.clamp(-slack, slack)
 }
 
 fn to_color_image(rgba: RgbaImage) -> egui::ColorImage {
@@ -1120,6 +1548,101 @@ fn main() -> eframe::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A 3x2 image whose pixels are numbered row by row:
+    /// 0 1 2
+    /// 3 4 5
+    fn numbered() -> egui::ColorImage {
+        let pixels = (0..6).map(egui::Color32::from_gray).collect();
+        egui::ColorImage::new([3, 2], pixels)
+    }
+
+    fn numbers(image: &egui::ColorImage) -> Vec<u8> {
+        image.pixels.iter().map(|p| p.r()).collect()
+    }
+
+    #[test]
+    fn view_transform_turns_pixels() {
+        let mut view = ViewTransform::default();
+        assert_eq!(numbers(&view.apply(&numbered())), [0, 1, 2, 3, 4, 5]);
+
+        view.rotate(1);
+        let turned = view.apply(&numbered());
+        assert_eq!(turned.size, [2, 3]);
+        assert_eq!(numbers(&turned), [3, 0, 4, 1, 5, 2]);
+
+        // Flips act on what is on screen, not on the original image.
+        view.flip_horizontal();
+        assert_eq!(numbers(&view.apply(&numbered())), [0, 3, 1, 4, 2, 5]);
+
+        view.flip_vertical();
+        assert_eq!(numbers(&view.apply(&numbered())), [2, 5, 1, 4, 0, 3]);
+
+        view.rotate(-1);
+        assert_eq!(numbers(&view.apply(&numbered())), [5, 4, 3, 2, 1, 0]);
+
+        view.rotate(2);
+        assert_eq!(view, ViewTransform::default());
+
+        view.flip_vertical();
+        assert_eq!(numbers(&view.apply(&numbered())), [3, 4, 5, 0, 1, 2]);
+    }
+
+    #[test]
+    fn zoom_keeps_the_anchor_and_stops_at_fit() {
+        let (fit, actual) = (0.5, 1.0);
+        let anchor = egui::vec2(100.0, -40.0);
+
+        // The image point under the anchor: (anchor - offset) / scale.
+        let (scale, offset) = apply_zoom(None, ZoomStep::By(2.0), anchor, fit, actual).unwrap();
+        assert_eq!(scale, 1.0);
+        assert_eq!((anchor - offset) / scale, anchor / fit);
+
+        let out = |placed| apply_zoom(placed, ZoomStep::By(0.4), anchor, fit, actual);
+        assert_eq!(out(Some((scale, offset))), None);
+        // A big image never gets smaller than the window.
+        assert_eq!(out(None), None);
+
+        assert_eq!(apply_zoom(None, ZoomStep::By(1e9), anchor, fit, actual).unwrap().0, MAX_ZOOM);
+        assert_eq!(apply_zoom(Some((3.0, anchor)), ZoomStep::Fit, anchor, fit, actual), None);
+
+        // A small image is fitted larger than life and can go down to actual size.
+        let small = |placed, step| apply_zoom(placed, step, egui::Vec2::ZERO, 4.0, actual);
+        assert_eq!(small(None, ZoomStep::By(0.1)).unwrap().0, 1.0);
+        assert_eq!(small(Some((8.0, anchor)), ZoomStep::Actual).unwrap().0, 1.0);
+    }
+
+    #[test]
+    fn zoomed_image_covers_the_window() {
+        let window = egui::vec2(100.0, 100.0);
+        let offset = clamp_offset(egui::vec2(500.0, -500.0), egui::vec2(300.0, 50.0), window);
+        // Wider than the window: its left edge stops at the window's. Shorter: centred.
+        assert_eq!(offset, egui::vec2(100.0, 0.0));
+    }
+
+    #[test]
+    fn zoom_follows_the_image_when_turned() {
+        for mirrored in [false, true] {
+            for turns in 0..4 {
+                let view = ViewTransform { turns, mirrored };
+                let (x, y) = view.source_point(0.2, 0.7);
+                let (bx, by) = view.screen_point(x, y);
+                assert!((bx - 0.2).abs() < 1e-9 && (by - 0.7).abs() < 1e-9);
+            }
+        }
+
+        let size = egui::vec2(400.0, 200.0);
+        let offset = egui::vec2(120.0, -30.0);
+        let zoom = Zoom::new(2.0, offset, ViewTransform::default(), size);
+        let back = zoom.offset(ViewTransform::default(), size);
+        assert!((back - offset).length() < 1e-3);
+
+        // A quarter turn clockwise carries the offset round with the image.
+        let mut turned = ViewTransform::default();
+        turned.rotate(1);
+        let after = zoom.offset(turned, egui::vec2(size.y, size.x));
+        assert!((after - egui::vec2(30.0, 120.0)).length() < 1e-3);
+    }
 
     #[test]
     fn natural_order() {

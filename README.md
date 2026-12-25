@@ -16,6 +16,8 @@
 - Remembers the images dropped onto a window, so you can scroll back to earlier ones
 - Left / right arrows step through the images in the folder, in the order Dolphin shows them
 - Keeps a searchable history of every image you have viewed, so you can go back to them later
+- Rotate and flip the view, without touching the file; photos open upright (EXIF orientation)
+- Fullscreen
 - Drag and drop
 - Native Wayland, with X11 as a fallback
 
@@ -28,11 +30,18 @@ timba path/to/image.png
 | Action           | Result                         |
 | ---------------- | ------------------------------ |
 | Double click     | Toggle maximize                |
-| Right click      | Context menu (history, copy image / path / name, show in folder, ...) |
+| Right click      | Context menu (history, copy image / path / name, show in folder, rotate, flip, ...) |
 | H                | Open the history of viewed images |
 | Ctrl+C           | Copy the image to the clipboard |
 | Mouse wheel      | Go back / forward in history   |
+| Ctrl + wheel     | Zoom in / out around the pointer |
+| + / -            | Zoom in / out                  |
+| 0 / 1            | Fit to window / actual size    |
+| Drag             | Move a zoomed image            |
 | Left / Right     | Previous / next image in folder |
+| R / Shift+R      | Rotate right / left            |
+| M / V            | Flip horizontally / vertically |
+| F or F11         | Toggle fullscreen (Escape leaves it) |
 | Drop a file      | Open it                        |
 
 Running `timba` with no argument opens an empty window you can drop images onto.
