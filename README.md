@@ -12,8 +12,8 @@
 
 - Opens PNG, JPEG, GIF (animated), WebP, BMP, TIFF, ICO, TGA, PNM, QOI, HDR and EXR
 - Image scales to fit the window and keeps its aspect ratio
-- Runs as a single window: opening another image sends it to the window that's already open
-- Remembers every image you've opened in the session, so you can scroll back to earlier ones
+- Every image opens in its own window
+- Remembers the images dropped onto a window, so you can scroll back to earlier ones
 - Drag and drop
 - Native Wayland, with X11 as a fallback
 
@@ -80,13 +80,13 @@ nix develop
 cargo run --release -- image.png
 ```
 
-## Socket protocol
+## Driving a window from a script
 
-The running window listens on `$XDG_RUNTIME_DIR/timba.sock`. Send it an
-absolute path ending in a newline and it replies `OK` or `ERR`:
+Start Timba with `--stdin` and it also opens every image path written to its
+standard input, one per line:
 
 ```sh
-printf '%s\n' "$PWD/image.png" | socat - UNIX-CONNECT:$XDG_RUNTIME_DIR/timba.sock
+(echo "$PWD/a.png"; sleep 5; echo "$PWD/b.png"; sleep 5) | timba --stdin
 ```
 
 `timber.py` uses this to show a random picture from a folder every minute.

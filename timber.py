@@ -2,17 +2,11 @@ import os
 import time
 import random
 import subprocess
-import socket
 import shutil
 
 BASE_DIR = "/mnt/struct_1/pics/"
 INTERVAL_SECONDS = 60
 VALID_EXTENSIONS = {".jpg", ".jpeg", ".png", ".gif"}
-SOCKET_PATH = (
-    os.path.join(os.environ["XDG_RUNTIME_DIR"], "timba.sock")
-    if os.environ.get("XDG_RUNTIME_DIR")
-    else f"/tmp/timba-{os.getuid()}.sock"
-)
 BINARY_PATH = shutil.which("timba") or "target/release/timba"
 
 
@@ -29,16 +23,20 @@ def get_all_images(base_dir):
     return images
 
 
-def send_to_socket(image_path):
-    """Sends the new path to the running Timba instance."""
+def start(image_path):
+    """Starts a Timba window that takes further paths on its stdin."""
+    return subprocess.Popen([BINARY_PATH, "--stdin", image_path], stdin=subprocess.PIPE)
+
+
+def send(proc, image_path):
+    """Sends the new path to the running Timba window."""
+    if proc.poll() is not None:
+        return False
+
     try:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
-            client.connect(SOCKET_PATH)
-            client.settimeout(5)
-            client.sendall(os.fsencode(image_path) + b"\n")
-            client.shutdown(socket.SHUT_WR)
-            response = client.recv(3)
-            return response == b"OK"
+        proc.stdin.write(os.fsencode(image_path) + b"\n")
+        proc.stdin.flush()
+        return True
     except OSError:
         return False
 
@@ -56,19 +54,16 @@ def main():
     # Start the first instance
     current_image = images.pop()
     print(current_image)
-    proc = subprocess.Popen([BINARY_PATH, current_image])
+    proc = start(current_image)
 
     while images:
         time.sleep(INTERVAL_SECONDS)
         image_path = images.pop()
         print(image_path)
 
-        # Try to send the new path to the socket
-        if not send_to_socket(image_path):
-            print("Instance not responding, restarting...")
-            # If the process died, clean up and restart
-            proc.terminate()
-            proc = subprocess.Popen([BINARY_PATH, image_path])
+        if not send(proc, image_path):
+            print("Window was closed, opening a new one...")
+            proc = start(image_path)
 
     print("No more images left.")
 

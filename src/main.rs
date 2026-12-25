@@ -3,10 +3,8 @@ use image::codecs::gif::GifDecoder;
 use image::{AnimationDecoder, DynamicImage, ImageFormat, ImageReader, RgbaImage};
 use std::ffi::OsStr;
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::Shutdown;
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::io::{BufRead, BufReader};
+use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::thread;
@@ -14,38 +12,23 @@ use std::time::{Duration, Instant};
 
 const APP_ID: &str = "timba";
 const ICON: &[u8] = include_bytes!("../img/icon.png");
-const SOCKET_TIMEOUT: Duration = Duration::from_secs(2);
 // GIFs with 0 delay are usually meant to play at ~10fps (browser behaviour).
 const MIN_FRAME_DELAY: Duration = Duration::from_millis(20);
 const DEFAULT_FRAME_DELAY: Duration = Duration::from_millis(100);
-
-/// Per-user socket path. Prefers $XDG_RUNTIME_DIR (always set on NixOS/KDE),
-/// falls back to a uid-suffixed file in /tmp so users don't collide.
-fn socket_path() -> PathBuf {
-    match std::env::var_os("XDG_RUNTIME_DIR") {
-        Some(dir) if !dir.is_empty() => Path::new(&dir).join("timba.sock"),
-        _ => {
-            let uid = fs::metadata("/proc/self").map(|m| {
-                use std::os::unix::fs::MetadataExt;
-                m.uid()
-            });
-            PathBuf::from(format!("/tmp/timba-{}.sock", uid.unwrap_or(0)))
-        }
-    }
-}
 
 struct TimbaApp {
     texture: Option<egui::TextureHandle>,
     image_path: Option<PathBuf>,
     error_message: Option<String>,
     original_size: Option<egui::Vec2>,
-    image_receiver: mpsc::Receiver<PathBuf>,
     gif_frames: Option<Vec<(egui::ColorImage, Duration)>>,
     current_frame: usize,
     last_frame_time: Instant,
     is_maximized: bool,
     history: Vec<PathBuf>,
     history_index: usize,
+    /// Paths read from stdin when started with --stdin.
+    stdin_paths: mpsc::Receiver<PathBuf>,
 }
 
 impl App for TimbaApp {
@@ -58,8 +41,8 @@ impl App for TimbaApp {
 
         let mut load_path = None;
 
-        while let Ok(new_path) = self.image_receiver.try_recv() {
-            load_path = Some(new_path);
+        while let Ok(path) = self.stdin_paths.try_recv() {
+            load_path = Some(path);
         }
 
         ui.input(|i| {
@@ -167,19 +150,19 @@ impl App for TimbaApp {
 }
 
 impl TimbaApp {
-    fn new(image_path: Option<PathBuf>, image_receiver: mpsc::Receiver<PathBuf>) -> Self {
+    fn new(image_path: Option<PathBuf>, stdin_paths: mpsc::Receiver<PathBuf>) -> Self {
         Self {
             texture: None,
             history: image_path.iter().cloned().collect(),
             image_path,
             error_message: None,
             original_size: None,
-            image_receiver,
             gif_frames: None,
             current_frame: 0,
             last_frame_time: Instant::now(),
             is_maximized: false,
             history_index: 0,
+            stdin_paths,
         }
     }
 
@@ -351,86 +334,37 @@ fn load_gif(path: &Path, max_side: usize) -> Result<Vec<(egui::ColorImage, Durat
     Ok(gif_frames)
 }
 
-/// Try to hand the path to an already running instance.
-/// Returns true if an instance accepted it.
-fn send_to_running_instance(socket: &Path, image_path: Option<&Path>) -> bool {
-    let Ok(mut stream) = UnixStream::connect(socket) else {
-        return false;
-    };
-
-    let Some(image_path) = image_path else {
-        // An instance is already running and there is nothing to show.
-        return true;
-    };
-
-    let _ = stream.set_read_timeout(Some(SOCKET_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(SOCKET_TIMEOUT));
-
-    if let Err(e) = stream
-        .write_all(image_path.as_os_str().as_bytes())
-        .and_then(|_| stream.write_all(b"\n"))
-        .and_then(|_| stream.shutdown(Shutdown::Write))
-    {
-        eprintln!("Failed to send path to existing instance: {}", e);
-        return false;
-    }
-
-    let mut response = Vec::new();
-    let _ = stream.take(16).read_to_end(&mut response);
-
-    if response.starts_with(b"OK") {
-        true
-    } else {
-        eprintln!(
-            "Existing instance rejected the image: {}",
-            String::from_utf8_lossy(&response)
-        );
-        // It is running and answered; don't start a second window.
-        true
-    }
-}
-
-fn handle_client(stream: UnixStream, tx: &mpsc::Sender<PathBuf>, ctx: &egui::Context) {
-    let _ = stream.set_read_timeout(Some(SOCKET_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(SOCKET_TIMEOUT));
-
-    let mut buffer = Vec::new();
-    let mut reader = BufReader::new(&stream).take(64 * 1024);
-    let read = reader.read_until(b'\n', &mut buffer);
-
-    // A client that didn't send a newline/EOF before the timeout still gets
-    // whatever it sent.
-    if buffer.last() == Some(&b'\n') {
-        buffer.pop();
-    }
-
-    let reply: &[u8] = if buffer.is_empty() {
-        if let Err(e) = read {
-            eprintln!("Error reading from socket: {}", e);
+/// Feed the window one image path per line from stdin, so a script can
+/// drive it (see timber.py).
+fn read_stdin_paths(tx: mpsc::Sender<PathBuf>, ctx: egui::Context) {
+    for line in std::io::stdin().lock().split(b'\n').map_while(Result::ok) {
+        if line.is_empty() {
+            continue;
         }
-        b"ERR"
-    } else {
-        let path = PathBuf::from(OsStr::from_bytes(&buffer));
 
-        if path.exists() && tx.send(path.clone()).is_ok() {
-            ctx.request_repaint();
-            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-            b"OK"
-        } else {
-            eprintln!("Received path does not exist: {}", path.display());
-            b"ERR"
+        if tx.send(PathBuf::from(std::ffi::OsString::from_vec(line))).is_err() {
+            break;
         }
-    };
 
-    let _ = (&stream).write_all(reply);
+        ctx.request_repaint();
+    }
 }
 
 fn main() -> eframe::Result<()> {
-    let arg = std::env::args_os().nth(1);
+    let mut arg = None;
+    let mut use_stdin = false;
 
-    if matches!(arg.as_deref().and_then(OsStr::to_str), Some("-h" | "--help")) {
-        println!("Usage: timba [image_path]");
-        return Ok(());
+    for a in std::env::args_os().skip(1) {
+        match a.to_str() {
+            Some("-h" | "--help") => {
+                println!("Usage: timba [--stdin] [image_path]");
+                println!("  --stdin  also open every image path written to stdin, one per line");
+                return Ok(());
+            }
+            Some("--stdin") => use_stdin = true,
+            _ if arg.is_none() => arg = Some(a),
+            _ => {}
+        }
     }
 
     let image_path = match arg {
@@ -447,33 +381,6 @@ fn main() -> eframe::Result<()> {
         }
         None => None,
     };
-
-    let socket = socket_path();
-
-    if send_to_running_instance(&socket, image_path.as_deref()) {
-        return Ok(());
-    }
-
-    // Nobody is listening: whatever is at the socket path is stale.
-    let _ = fs::remove_file(&socket);
-
-    let listener = match UnixListener::bind(&socket) {
-        Ok(l) => Some(l),
-        Err(e) => {
-            eprintln!("Failed to bind socket {}: {}", socket.display(), e);
-            None
-        }
-    };
-    let owns_socket = listener.is_some();
-
-    if owns_socket {
-        let socket = socket.clone();
-        ctrlc::set_handler(move || {
-            let _ = fs::remove_file(&socket);
-            std::process::exit(0);
-        })
-        .expect("Error setting signal handler");
-    }
 
     let (tx, rx) = mpsc::channel();
     let app = TimbaApp::new(image_path, rx);
@@ -494,25 +401,16 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
 
-    let result = eframe::run_native(
+    eframe::run_native(
         "Timba",
         options,
         Box::new(move |cc| {
-            if let Some(listener) = listener {
+            if use_stdin {
                 let ctx = cc.egui_ctx.clone();
-                thread::spawn(move || {
-                    for stream in listener.incoming().flatten() {
-                        handle_client(stream, &tx, &ctx);
-                    }
-                });
+                thread::spawn(move || read_stdin_paths(tx, ctx));
             }
+
             Ok(Box::new(app))
         }),
-    );
-
-    if owns_socket {
-        let _ = fs::remove_file(&socket);
-    }
-
-    result
+    )
 }
