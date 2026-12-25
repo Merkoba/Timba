@@ -12,6 +12,7 @@
 
 - Opens PNG, JPEG, GIF (animated), WebP, BMP, TIFF, ICO, TGA, PNM, QOI, HDR and EXR
 - Image scales to fit the window and keeps its aspect ratio
+- Title bar shows the file name, resolution, file size and zoom
 - Every image opens in its own window
 - Remembers the images dropped onto a window, so you can scroll back to earlier ones
 - Left / right arrows step through the images in the folder, in the order Dolphin shows them
@@ -53,6 +54,10 @@ Every image you view is remembered in `~/.local/state/timba/history` (the last
 newest first. Type to filter: every word has to appear somewhere in the path, so
 `cat 2024` finds `/pics/2024/cat.png`. Click an image to open it, or use
 Up / Down and Enter. Escape closes the list.
+
+Each row shows a small thumbnail, saved in `~/.cache/timba/thumbs` when the
+image is opened. Images viewed before thumbnails existed get theirs the next
+time they are opened. The folder can be deleted at any time.
 
 ## Install on NixOS
 

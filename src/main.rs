@@ -1,7 +1,7 @@
 use eframe::{egui, App, Frame};
 use std::cmp::Ordering;
-use std::collections::HashSet;
-use std::ffi::{c_char, c_void, CString};
+use std::collections::{HashSet, VecDeque};
+use std::ffi::{c_char, c_void, CString, OsString};
 use std::os::unix::ffi::OsStrExt;
 use std::time::SystemTime;
 use image::codecs::gif::GifDecoder;
@@ -11,6 +11,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::mpsc;
 use std::process::Command;
 use std::thread;
@@ -23,6 +24,14 @@ const MIN_FRAME_DELAY: Duration = Duration::from_millis(20);
 const DEFAULT_FRAME_DELAY: Duration = Duration::from_millis(100);
 /// How many viewed images the history file keeps.
 const VIEWED_LIMIT: usize = 20_000;
+/// Longest side of the thumbnails saved for the history window, in pixels.
+const THUMB_SIZE: u32 = 96;
+/// Side of the box a thumbnail gets in a row of the history window.
+const THUMB_ROW: f32 = 48.0;
+/// Shows through the transparent parts of a thumbnail; JPEG has no alpha.
+const THUMB_BACKDROP: u8 = 128;
+/// How many thumbnails the history window keeps as textures at once.
+const THUMBS_LOADED: usize = 256;
 /// How much one press of + or - zooms.
 const KEY_ZOOM_STEP: f32 = 1.25;
 /// The closest zoom, in screen pixels per image pixel.
@@ -58,6 +67,10 @@ struct TimbaApp {
     last_recorded: Option<PathBuf>,
     /// When the history window was last closed.
     dialog_closed_at: Option<Instant>,
+    /// Size of the open file in bytes, for the title bar.
+    file_size: Option<u64>,
+    /// The title the window was last given, so it is only set when it changes.
+    title: String,
 }
 
 impl App for TimbaApp {
@@ -163,6 +176,9 @@ impl App for TimbaApp {
 
         self.advance_animation(&ctx);
 
+        // The size and zoom the image is drawn at, for the title bar.
+        let mut shown_image = None;
+
         let response = egui::CentralPanel::default()
             .show(ui, |ui| {
                 ui.set_min_size(egui::Vec2::ZERO);
@@ -231,6 +247,7 @@ impl App for TimbaApp {
                         );
 
                         ui.painter().add(self.view.mesh(texture.id(), rect));
+                        shown_image = Some((turned_size, scale / actual));
                     }
                     _ => {
                         let text = if self.image_path.is_some() {
@@ -243,6 +260,8 @@ impl App for TimbaApp {
                 }
             })
             .response;
+
+        self.update_title(shown_image, &ctx);
 
         // Single click handler for the whole window (the image does not sense
         // clicks itself, so a double click can't toggle maximize twice).
@@ -301,6 +320,8 @@ impl TimbaApp {
             pending_zoom: None,
             pending_pan: egui::Vec2::ZERO,
             history_index: 0,
+            file_size: None,
+            title: String::new(),
             stdin_paths,
             viewed_dialog: None,
             pending_open: None,
@@ -509,6 +530,24 @@ impl TimbaApp {
         self.load_image(ctx);
     }
 
+    /// Name the window after the image, with its resolution, file size and
+    /// zoom once it is on screen. `shown` is the size in image pixels and the
+    /// zoom in screen pixels per image pixel.
+    fn update_title(&mut self, shown: Option<(egui::Vec2, f32)>, ctx: &egui::Context) {
+        let name = self
+            .image_path
+            .as_ref()
+            .and_then(|path| path.file_name())
+            .map(|name| name.to_string_lossy());
+
+        let title = window_title(name.as_deref(), shown, self.file_size);
+
+        if title != self.title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.title = title;
+        }
+    }
+
     fn load_image(&mut self, ctx: &egui::Context) {
         // Images are drawn only once both texture and original_size are set.
         self.texture = None;
@@ -521,17 +560,21 @@ impl TimbaApp {
             return;
         };
 
-        let title = path
-            .file_name()
-            .map(|n| format!("{} - Timba", n.to_string_lossy()))
-            .unwrap_or_else(|| "Timba".to_owned());
-        ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+        self.file_size = fs::metadata(&path).ok().map(|meta| meta.len());
 
         let max_side = ctx.input(|i| i.max_texture_side);
 
         let result = match ImageReader::open(&path).and_then(|r| r.with_guessed_format()) {
             Ok(reader) if reader.format() == Some(ImageFormat::Gif) => {
-                load_gif(&path, max_side).map(|frames| self.set_frames(frames, ctx))
+                load_gif(&path, max_side).map(|frames| {
+                    // GIF pixels are opaque or fully clear, so the
+                    // premultiplied bytes are the plain ones too.
+                    let [w, h] = frames[0].0.size;
+                    save_thumb(&path, || {
+                        RgbaImage::from_raw(w as u32, h as u32, frames[0].0.as_raw().to_vec())
+                    });
+                    self.set_frames(frames, ctx);
+                })
             }
             Ok(reader) => decode_oriented(reader)
                 .map_err(|e| format!("Failed to load image: {}", e))
@@ -570,7 +613,8 @@ impl TimbaApp {
             .unwrap_or_else(|| OsStr::new("image"))
             .to_string_lossy();
 
-        self.texture = Some(ctx.load_texture(name, to_color_image(rgba), egui::TextureOptions::LINEAR));
+        self.texture = Some(ctx.load_texture(name, to_color_image(&rgba), egui::TextureOptions::LINEAR));
+        save_thumb(path, move || Some(rgba));
     }
 
     fn set_frames(&mut self, frames: Vec<(egui::ColorImage, Duration)>, ctx: &egui::Context) {
@@ -629,6 +673,15 @@ struct ViewedEntry {
     dir: String,
     /// Lowercase full path, matched against the filter.
     haystack: String,
+    thumb: Thumb,
+}
+
+/// The thumbnail of a history entry; read from disk once its row shows up.
+enum Thumb {
+    Unloaded,
+    /// No thumbnail was saved, or it can't be read.
+    Missing,
+    Loaded(egui::TextureHandle),
 }
 
 /// The history window: every image viewed in the past, newest first, with a
@@ -642,14 +695,17 @@ struct ViewedDialog {
     selected: usize,
     scroll_offset: f32,
     view_height: f32,
+    thumb_dir: Option<PathBuf>,
+    /// Entries holding a thumbnail texture, oldest first.
+    loaded_thumbs: VecDeque<usize>,
 }
 
 impl ViewedDialog {
     fn new() -> Self {
-        Self::from_paths(load_viewed())
+        Self::from_paths(load_viewed(), thumb_dir())
     }
 
-    fn from_paths(paths: Vec<PathBuf>) -> Self {
+    fn from_paths(paths: Vec<PathBuf>, thumb_dir: Option<PathBuf>) -> Self {
         let entries: Vec<ViewedEntry> = paths
             .into_iter()
             .map(|path| {
@@ -662,6 +718,7 @@ impl ViewedDialog {
                     dir: lossy(path.parent().map(Path::as_os_str)),
                     haystack: path.to_string_lossy().to_lowercase(),
                     path,
+                    thumb: Thumb::Unloaded,
                 }
             })
             .collect();
@@ -673,6 +730,36 @@ impl ViewedDialog {
             selected: 0,
             scroll_offset: 0.0,
             view_height: 0.0,
+            thumb_dir,
+            loaded_thumbs: VecDeque::new(),
+        }
+    }
+
+    /// Read the thumbnail of an entry that is about to be drawn.
+    fn load_thumb(&mut self, index: usize, ctx: &egui::Context) {
+        if !matches!(self.entries[index].thumb, Thumb::Unloaded) {
+            return;
+        }
+
+        let texture = self.thumb_dir.as_ref().and_then(|dir| {
+            let file = dir.join(thumb_name(&self.entries[index].path));
+            let image = image::open(file).ok()?.to_rgba8();
+            Some(ctx.load_texture("thumb", to_color_image(&image), egui::TextureOptions::LINEAR))
+        });
+
+        let Some(texture) = texture else {
+            self.entries[index].thumb = Thumb::Missing;
+            return;
+        };
+
+        self.entries[index].thumb = Thumb::Loaded(texture);
+        self.loaded_thumbs.push_back(index);
+
+        // Scrolling through a long history must not pile up textures.
+        if self.loaded_thumbs.len() > THUMBS_LOADED {
+            if let Some(old) = self.loaded_thumbs.pop_front() {
+                self.entries[old].thumb = Thumb::Unloaded;
+            }
         }
     }
 
@@ -691,10 +778,14 @@ impl ViewedDialog {
     fn ui(&mut self, ui: &mut egui::Ui) -> Option<PathBuf> {
         let screen = ui.ctx().content_rect();
         ui.set_width((screen.width() - 60.0).clamp(200.0, 700.0));
-        let list_height = (screen.height() - 140.0).clamp(60.0, 480.0);
+        let list_height = (screen.height() - 140.0).clamp(60.0, 640.0);
+
+        let font = egui::TextStyle::Button.resolve(ui.style());
+        let row_height = THUMB_ROW + ui.spacing().button_padding.y * 2.0;
+        let row_step = row_height + ui.spacing().item_spacing.y;
 
         let (step, enter) = ui.input(|i| {
-            let page = (self.view_height / 24.0).max(1.0) as isize;
+            let page = (self.view_height / row_step).max(1.0) as isize;
             let step = i.key_pressed(egui::Key::ArrowDown) as isize
                 - i.key_pressed(egui::Key::ArrowUp) as isize
                 + page * i.key_pressed(egui::Key::PageDown) as isize
@@ -732,12 +823,6 @@ impl ViewedDialog {
         ui.weak(format!("{} of {} images", self.matches.len(), self.entries.len()));
         ui.separator();
 
-        let font = egui::TextStyle::Button.resolve(ui.style());
-        let row_height = (ui.text_style_height(&egui::TextStyle::Button)
-            + ui.spacing().button_padding.y * 2.0)
-            .max(ui.spacing().interact_size.y);
-        let row_step = row_height + ui.spacing().item_spacing.y;
-
         let mut scroll_area = egui::ScrollArea::vertical()
             .max_height(list_height)
             .auto_shrink([false, false]);
@@ -762,11 +847,13 @@ impl ViewedDialog {
 
         let name_color = ui.visuals().strong_text_color();
         let dir_color = ui.visuals().weak_text_color();
+        let thumb_id = egui::Id::new("viewed_thumb");
 
         let output = scroll_area.show_rows(ui, row_height, self.matches.len(), |ui, rows| {
             ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), |ui| {
                 for row in rows {
                     let index = self.matches[row];
+                    self.load_thumb(index, ui.ctx());
                     let entry = &self.entries[index];
                     let format = |color| egui::TextFormat {
                         font_id: font.clone(),
@@ -778,11 +865,25 @@ impl ViewedDialog {
                     job.append(&entry.name, 0.0, format(name_color));
                     job.append(&entry.dir, 12.0, format(dir_color));
 
-                    let button = egui::Button::selectable(row == self.selected, job)
+                    // The thumbnail is painted into a box of its own, so the
+                    // names line up whatever shape the images have.
+                    let thumb_box = egui::Atom::custom(thumb_id, egui::Vec2::splat(THUMB_ROW));
+                    let button = egui::Button::selectable(row == self.selected, (thumb_box, job))
                         .truncate()
                         .min_size(egui::vec2(0.0, row_height));
 
-                    if ui.add(button).clicked() {
+                    let response = button.atom_ui(ui);
+
+                    if let (Some(rect), Thumb::Loaded(texture)) =
+                        (response.rect(thumb_id), &entry.thumb)
+                    {
+                        let size = texture.size_vec2();
+                        let fitted = size * (THUMB_ROW / size.max_elem());
+                        egui::Image::new(texture)
+                            .paint_at(ui, egui::Rect::from_center_size(rect.center(), fitted));
+                    }
+
+                    if response.clicked() {
                         chosen = Some(index);
                     }
                 }
@@ -793,6 +894,125 @@ impl ViewedDialog {
         self.view_height = output.inner_rect.height();
 
         chosen.map(|index| self.entries[index].path.clone())
+    }
+}
+
+fn thumb_dir() -> Option<PathBuf> {
+    Some(xdg_dir("XDG_CACHE_HOME", ".cache")?.join("timba/thumbs"))
+}
+
+/// File name of an image's thumbnail: a hash (FNV-1a) of the image's path.
+fn thumb_name(source: &Path) -> String {
+    let hash = source
+        .as_os_str()
+        .as_bytes()
+        .iter()
+        .fold(0xcbf29ce484222325_u64, |hash, byte| {
+            (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3)
+        });
+
+    format!("{hash:016x}.jpg")
+}
+
+/// Whether a thumbnail exists and was made from the image as it is now.
+/// A thumbnail carries the modification time of the image it was made from,
+/// which also catches an image replaced by an older file.
+fn thumb_is_fresh(thumb: &Path, source: &Path) -> bool {
+    let modified = |path: &Path| unix_seconds(fs::metadata(path).and_then(|m| m.modified()));
+
+    match (modified(thumb), modified(source)) {
+        (Some(thumb), Some(source)) => thumb == source,
+        _ => false,
+    }
+}
+
+/// Shrink an image to thumbnail size, over a plain backdrop.
+fn make_thumb(rgba: &RgbaImage) -> image::RgbImage {
+    let (w, h) = rgba.dimensions();
+    let scale = (f64::from(THUMB_SIZE) / f64::from(w.max(h))).min(1.0);
+    let side = |side: u32| ((f64::from(side) * scale).round() as u32).max(1);
+    let small = image::imageops::thumbnail(rgba, side(w), side(h));
+
+    image::RgbImage::from_fn(small.width(), small.height(), |x, y| {
+        let [r, g, b, a] = small.get_pixel(x, y).0.map(u32::from);
+        let blend = |c: u32| ((c * a + u32::from(THUMB_BACKDROP) * (255 - a) + 127) / 255) as u8;
+        image::Rgb([blend(r), blend(g), blend(b)])
+    })
+}
+
+/// Write a thumbnail, stamped with the modification time of its image.
+fn write_thumb(thumb: &Path, rgba: &RgbaImage, stamp: Option<SystemTime>) -> std::io::Result<()> {
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    let mut data = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut data, 80)
+        .encode_image(&make_thumb(rgba))
+        .map_err(std::io::Error::other)?;
+
+    let dir = thumb.parent().unwrap_or(Path::new("/"));
+    fs::create_dir_all(dir)?;
+
+    // Written aside and renamed, so a half-written file is never read.
+    let count = COUNTER.fetch_add(1, AtomicOrdering::Relaxed);
+    let tmp = dir.join(format!("tmp{}-{}.jpg", std::process::id(), count));
+
+    let write = || {
+        let mut file = fs::File::create(&tmp)?;
+        file.write_all(&data)?;
+
+        if let Some(stamp) = stamp {
+            file.set_modified(stamp)?;
+        }
+
+        fs::rename(&tmp, thumb)
+    };
+
+    write().inspect_err(|_| {
+        let _ = fs::remove_file(&tmp);
+    })
+}
+
+/// Save a thumbnail of an image that was just opened, for the history
+/// window, unless an up to date one exists. `pixels` is only called when one
+/// is needed; shrinking and writing happen on a thread of their own.
+fn save_thumb(source: &Path, pixels: impl FnOnce() -> Option<RgbaImage>) {
+    let Some(dir) = thumb_dir() else {
+        return;
+    };
+
+    let thumb = dir.join(thumb_name(source));
+
+    if thumb_is_fresh(&thumb, source) {
+        return;
+    }
+
+    let stamp = fs::metadata(source).and_then(|m| m.modified()).ok();
+
+    let Some(rgba) = pixels().filter(|rgba| rgba.width() > 0 && rgba.height() > 0) else {
+        return;
+    };
+
+    thread::spawn(move || {
+        if let Err(e) = write_thumb(&thumb, &rgba, stamp) {
+            eprintln!("{}: cannot save thumbnail: {}", thumb.display(), e);
+        }
+    });
+}
+
+/// Delete the thumbnails of images that are no longer in the history.
+fn prune_thumbs(dir: &Path, keep: &[PathBuf]) {
+    let keep: HashSet<OsString> = keep.iter().map(|path| thumb_name(path).into()).collect();
+
+    let Ok(files) = fs::read_dir(dir) else {
+        return;
+    };
+
+    for file in files.flatten() {
+        let name = file.file_name();
+
+        if name.as_bytes().ends_with(b".jpg") && !keep.contains(&name) {
+            let _ = fs::remove_file(file.path());
+        }
     }
 }
 
@@ -861,6 +1081,10 @@ fn load_viewed() -> Vec<PathBuf> {
 
         if fs::write(&tmp, data).and_then(|_| fs::rename(&tmp, &file)).is_err() {
             let _ = fs::remove_file(&tmp);
+        }
+
+        if let Some(dir) = thumb_dir() {
+            prune_thumbs(&dir, &paths);
         }
     }
 
@@ -1134,7 +1358,45 @@ fn clamp_offset(offset: egui::Vec2, image: egui::Vec2, window: egui::Vec2) -> eg
     offset.clamp(-slack, slack)
 }
 
-fn to_color_image(rgba: RgbaImage) -> egui::ColorImage {
+/// The window title: "cat.png - 1920×1080 - 2.4 MB - 50% - Timba", with only
+/// the parts that are known.
+fn window_title(name: Option<&str>, shown: Option<(egui::Vec2, f32)>, bytes: Option<u64>) -> String {
+    let Some(name) = name else {
+        return "Timba".to_owned();
+    };
+
+    let mut parts = vec![name.to_owned()];
+
+    if let Some((size, zoom)) = shown {
+        parts.push(format!("{}×{}", size.x, size.y));
+        parts.extend(bytes.map(format_size));
+        parts.push(format!("{}%", (zoom * 100.0).round()));
+    }
+
+    parts.push("Timba".to_owned());
+    parts.join(" - ")
+}
+
+/// A file size the way file managers show it: "512 B", "2.4 MB".
+fn format_size(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+
+    let mut value = bytes as f64;
+    let mut unit = 0;
+
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+
+    if unit == 0 {
+        format!("{} B", bytes)
+    } else {
+        format!("{:.1} {}", value, UNITS[unit])
+    }
+}
+
+fn to_color_image(rgba: &RgbaImage) -> egui::ColorImage {
     let size = [rgba.width() as usize, rgba.height() as usize];
     egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw())
 }
@@ -1180,7 +1442,7 @@ fn load_gif(path: &Path, max_side: usize) -> Result<Vec<(egui::ColorImage, Durat
         }
 
         let rgba = fit_texture(frame.into_buffer(), max_side);
-        gif_frames.push((to_color_image(rgba), duration));
+        gif_frames.push((to_color_image(&rgba), duration));
     }
 
     if gif_frames.is_empty() {
@@ -1645,6 +1907,21 @@ mod tests {
     }
 
     #[test]
+    fn title_shows_what_is_known() {
+        let shown = Some((egui::vec2(1920.0, 1080.0), 0.5));
+
+        assert_eq!(window_title(None, None, None), "Timba");
+        assert_eq!(window_title(Some("cat.png"), None, Some(10)), "cat.png - Timba");
+        assert_eq!(
+            window_title(Some("cat.png"), shown, Some(2_500_000)),
+            "cat.png - 1920×1080 - 2.4 MB - 50% - Timba"
+        );
+        assert_eq!(window_title(Some("cat.png"), shown, None), "cat.png - 1920×1080 - 50% - Timba");
+        assert_eq!(format_size(512), "512 B");
+        assert_eq!(format_size(1536), "1.5 KB");
+    }
+
+    #[test]
     fn natural_order() {
         let mut names = vec!["img10.png", "b.png", "IMG2.png", "img_1.png", "img02.png", "A.png"];
         names.sort_by(|a, b| natural_cmp(a, b));
@@ -1697,7 +1974,7 @@ mod tests {
         paths.insert(300, PathBuf::from("/other/cat-2024.jpg"));
 
         let ctx = egui::Context::default();
-        let mut dialog = ViewedDialog::from_paths(paths);
+        let mut dialog = ViewedDialog::from_paths(paths, None);
 
         assert_eq!(dialog_frame(&ctx, &mut dialog, vec![]), None);
         assert_eq!(dialog.matches.len(), 502);
@@ -1708,7 +1985,7 @@ mod tests {
         }
         dialog_frame(&ctx, &mut dialog, vec![]);
         assert!(dialog.selected > 3);
-        let top = dialog.selected as f32 * 20.0;
+        let top = dialog.selected as f32 * 48.0;
         assert!(dialog.scroll_offset > 0.0 && dialog.scroll_offset <= top + 60.0);
 
         dialog_frame(&ctx, &mut dialog, vec![egui::Event::Text("CAT 2024".to_owned())]);
@@ -1740,6 +2017,69 @@ mod tests {
             dialog_frame(&ctx, &mut dialog, vec![click(pos, false)])
         });
         assert_eq!(clicked, Some(PathBuf::from("/pics/2024/Cat.png")));
+    }
+
+    #[test]
+    fn thumbnails_are_saved_shown_and_pruned() {
+        let dir = std::env::temp_dir().join(format!("timba-test-thumbs-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+
+        let wide = PathBuf::from("/pics/wide.png");
+        let gone = PathBuf::from("/pics/gone.png");
+        let never = PathBuf::from("/pics/never.png");
+
+        // Half red, half clear: the clear half takes the backdrop.
+        let rgba = RgbaImage::from_fn(400, 100, |x, _| {
+            image::Rgba(if x < 200 { [255, 0, 0, 255] } else { [0, 0, 0, 0] })
+        });
+        let small = make_thumb(&rgba);
+        assert_eq!(small.dimensions(), (THUMB_SIZE, THUMB_SIZE / 4));
+        assert_eq!(small.get_pixel(2, 2).0, [255, 0, 0]);
+        assert_eq!(small.get_pixel(THUMB_SIZE - 3, 2).0, [THUMB_BACKDROP; 3]);
+
+        // Small images are not blown up.
+        assert_eq!(make_thumb(&RgbaImage::new(10, 4)).dimensions(), (10, 4));
+
+        write_thumb(&dir.join(thumb_name(&wide)), &rgba, None).unwrap();
+        write_thumb(&dir.join(thumb_name(&gone)), &rgba, None).unwrap();
+        assert_ne!(thumb_name(&wide), thumb_name(&gone));
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+
+        let ctx = egui::Context::default();
+        let paths = vec![wide.clone(), never.clone()];
+        let mut dialog = ViewedDialog::from_paths(paths.clone(), Some(dir.clone()));
+        dialog_frame(&ctx, &mut dialog, vec![]);
+        dialog_frame(&ctx, &mut dialog, vec![]);
+
+        match &dialog.entries[0].thumb {
+            Thumb::Loaded(texture) => assert_eq!(texture.size(), [96, 24]),
+            _ => panic!("thumbnail not loaded"),
+        }
+        assert!(matches!(dialog.entries[1].thumb, Thumb::Missing));
+        assert_eq!(dialog.loaded_thumbs, [0]);
+
+        // A thumbnail is fresh while its image keeps the time it was made at.
+        let thumb = dir.join(thumb_name(&wide));
+        let source = dir.join("source.png");
+        assert!(!thumb_is_fresh(&thumb, &source));
+        fs::write(&source, b"x").unwrap();
+        let made = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        let touch = |time| fs::File::options().write(true).open(&source).unwrap().set_modified(time).unwrap();
+        touch(made);
+        assert!(!thumb_is_fresh(&thumb, &source));
+        write_thumb(&thumb, &rgba, Some(made)).unwrap();
+        assert!(thumb_is_fresh(&thumb, &source));
+        touch(made + Duration::from_secs(60));
+        assert!(!thumb_is_fresh(&thumb, &source));
+        touch(made - Duration::from_secs(60));
+        assert!(!thumb_is_fresh(&thumb, &source));
+
+        prune_thumbs(&dir, &paths);
+        assert!(thumb.exists());
+        assert!(!dir.join(thumb_name(&gone)).exists());
+        assert!(source.exists());
+
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
