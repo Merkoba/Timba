@@ -17,6 +17,8 @@ use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod drag;
+
 const APP_ID: &str = "timba";
 const ICON: &[u8] = include_bytes!("../img/icon.png");
 // GIFs with 0 delay are usually meant to play at ~10fps (browser behaviour).
@@ -71,6 +73,12 @@ struct TimbaApp {
     file_size: Option<u64>,
     /// The title the window was last given, so it is only set when it changes.
     title: String,
+    /// Drags the image out of the window. Only on Wayland.
+    drag: Option<drag::DragSource>,
+    /// A small copy of the image, to follow the pointer while it is dragged.
+    drag_icon: Option<RgbaImage>,
+    /// A drag out of the window began, so its button release will never come.
+    drag_began: bool,
 }
 
 impl App for TimbaApp {
@@ -267,8 +275,18 @@ impl App for TimbaApp {
         // clicks itself, so a double click can't toggle maximize twice).
         let interact_response = response.interact(egui::Sense::click_and_drag());
 
-        // Dragging moves a zoomed image around.
-        if self.zoom.is_some() && interact_response.dragged_by(egui::PointerButton::Primary) {
+        // Dragging takes the image out of the window, into other programs.
+        // A zoomed image is moved around instead, unless Ctrl is held.
+        let ctrl = ui.input(|i| i.modifiers.command);
+
+        if interact_response.drag_started_by(egui::PointerButton::Primary)
+            && (self.zoom.is_none() || ctrl)
+        {
+            self.drag_out(&ctx);
+        } else if self.zoom.is_some()
+            && !ctrl
+            && interact_response.dragged_by(egui::PointerButton::Primary)
+        {
             self.pending_pan += interact_response.drag_delta();
             ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
         }
@@ -300,6 +318,19 @@ impl App for TimbaApp {
 
         self.show_viewed_dialog(&ctx);
     }
+
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        // The compositor takes the pointer for the length of a drag, and the
+        // button is let go somewhere else; egui would think it is still held.
+        if std::mem::take(&mut self.drag_began) {
+            raw_input.events.push(egui::Event::PointerButton {
+                pos: ctx.input(|i| i.pointer.interact_pos()).unwrap_or_default(),
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: raw_input.modifiers,
+            });
+        }
+    }
 }
 
 impl TimbaApp {
@@ -327,6 +358,9 @@ impl TimbaApp {
             pending_open: None,
             last_recorded: None,
             dialog_closed_at: None,
+            drag: None,
+            drag_icon: None,
+            drag_began: false,
         }
     }
 
@@ -497,6 +531,21 @@ impl TimbaApp {
         }
     }
 
+    /// Start dragging the file of the open image out of the window.
+    fn drag_out(&mut self, ctx: &egui::Context) {
+        let (Some(drag), Some(path), Some(_)) = (&self.drag, &self.image_path, &self.texture)
+        else {
+            return;
+        };
+
+        let scale = ctx.pixels_per_point().ceil() as i32;
+
+        if drag.start(path, self.drag_icon.as_ref(), scale) {
+            self.drag_began = true;
+            ctx.request_repaint();
+        }
+    }
+
     fn show_viewed_dialog(&mut self, ctx: &egui::Context) {
         let Some(dialog) = &mut self.viewed_dialog else {
             return;
@@ -555,6 +604,7 @@ impl TimbaApp {
         self.original_size = None;
         self.gif_frames = None;
         self.current_frame = 0;
+        self.drag_icon = None;
 
         let Some(path) = self.image_path.clone() else {
             return;
@@ -570,9 +620,11 @@ impl TimbaApp {
                     // GIF pixels are opaque or fully clear, so the
                     // premultiplied bytes are the plain ones too.
                     let [w, h] = frames[0].0.size;
-                    save_thumb(&path, || {
+                    let first = || {
                         RgbaImage::from_raw(w as u32, h as u32, frames[0].0.as_raw().to_vec())
-                    });
+                    };
+                    self.drag_icon = first().map(|rgba| drag::icon_source(&rgba));
+                    save_thumb(&path, first);
                     self.set_frames(frames, ctx);
                 })
             }
@@ -614,6 +666,7 @@ impl TimbaApp {
             .to_string_lossy();
 
         self.texture = Some(ctx.load_texture(name, to_color_image(&rgba), egui::TextureOptions::LINEAR));
+        self.drag_icon = Some(drag::icon_source(&rgba));
         save_thumb(path, move || Some(rgba));
     }
 
@@ -1775,7 +1828,7 @@ fn main() -> eframe::Result<()> {
     };
 
     let (tx, rx) = mpsc::channel();
-    let app = TimbaApp::new(image_path, rx);
+    let mut app = TimbaApp::new(image_path, rx);
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_app_id(APP_ID)
@@ -1802,6 +1855,7 @@ fn main() -> eframe::Result<()> {
                 thread::spawn(move || read_stdin_paths(tx, ctx));
             }
 
+            app.drag = drag::DragSource::new(cc);
             Ok(Box::new(app))
         }),
     )

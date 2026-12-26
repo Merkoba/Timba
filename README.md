@@ -19,7 +19,7 @@
 - Keeps a searchable history of every image you have viewed, so you can go back to them later
 - Rotate and flip the view, without touching the file; photos open upright (EXIF orientation)
 - Fullscreen
-- Drag and drop
+- Drag and drop, both ways: drop an image in to open it, drag the open one out into another program (Wayland)
 - Native Wayland, with X11 as a fallback
 
 ## Usage
@@ -38,7 +38,8 @@ timba path/to/image.png
 | Ctrl + wheel     | Zoom in / out around the pointer |
 | + / -            | Zoom in / out                  |
 | 0 / 1            | Fit to window / actual size    |
-| Drag             | Move a zoomed image            |
+| Drag             | Drag the image into another program (a zoomed image is moved instead) |
+| Ctrl + drag      | Drag a zoomed image into another program |
 | Left / Right     | Previous / next image in folder |
 | R / Shift+R      | Rotate right / left            |
 | M / V            | Flip horizontally / vertically |

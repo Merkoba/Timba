@@ -3489,6 +3489,9 @@ dependencies = [
  "eframe",
  "egui",
  "image",
+ "raw-window-handle",
+ "wayland-backend",
+ "wayland-client",
 ]
 
 [[package]]

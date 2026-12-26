@@ -8,3 +8,6 @@ license = "GPL-3.0-or-later"
 eframe = "0.35.0"
 egui = "0.35.0"
 image = "0.25.10"
+raw-window-handle = "0.6"
+wayland-backend = { version = "0.3", features = ["client_system"] }
+wayland-client = "0.31"
